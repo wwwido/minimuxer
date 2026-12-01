@@ -117,7 +117,11 @@ final internal class HeartbeatService {
             }
 
             do {
-                currentInterval = try await self.gateway.performHeartbeat(interval: currentInterval)
+                // +5s 余量：等待时长若与设备的心跳间隔相等，会在常驻连接上临界超时
+                currentInterval = try await self.gateway.performHeartbeat(interval: currentInterval) + 5
+                if !lastBeatSuccessful {
+                    debugLog("[minimuxer] heartbeat-task: heartbeat established")
+                }
                 lastBeatSuccessful = true
                 lastErrorDescription = nil
             } catch {

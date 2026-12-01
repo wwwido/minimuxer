@@ -327,7 +327,12 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         retargetUsbmuxdAddr()
         // start our fake usbmuxd server for lockdown protocol based clients if required
         try await restartMuxerServer()
-        
+
+        // lockdown 走网络时，设备要求有常驻心跳，否则会掐断其它服务连接
+        if self.gateway.pairingFileType != .rppairing {
+            await self.heartbeat.start()
+        }
+
         // mark ready!
         await state.with{
             $0.status = .started

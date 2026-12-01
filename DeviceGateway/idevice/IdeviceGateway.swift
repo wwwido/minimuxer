@@ -535,14 +535,13 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI {
         return try action(client)
     }
 
-    private func performWithTcpService<T>(
+    /// 建立 lockdown(TCP) 服务连接并返回 client；由调用方负责释放。
+    private func connectTcpService(
         connect: @escaping (OpaquePointer?, UnsafeMutablePointer<OpaquePointer?>?) -> UnsafeMutablePointer<IdeviceFfiError>?,
-        cleanup: @escaping (OpaquePointer?) -> Void,
-        serviceName: String,
-        action: (OpaquePointer) throws -> T
-    ) throws -> T {
+        serviceName: String
+    ) throws -> OpaquePointer {
         verboseLog("[IdeviceGateway] performWithTcpService(\(serviceName)) started")
-        
+
         guard let deviceEndpointIp = deviceEndpointIp else {
             debugLog("[IdeviceGateway] performWithTcpService(\(serviceName)) failed because deviceEndpointIp is nil")
             throw IdeviceGatewayError(.deviceEndpointIpNotAvailable)
@@ -604,6 +603,16 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI {
         guard let client = client else {
             throw IdeviceGatewayError(.noConnection)
         }
+        return client
+    }
+
+    private func performWithTcpService<T>(
+        connect: @escaping (OpaquePointer?, UnsafeMutablePointer<OpaquePointer?>?) -> UnsafeMutablePointer<IdeviceFfiError>?,
+        cleanup: @escaping (OpaquePointer?) -> Void,
+        serviceName: String,
+        action: (OpaquePointer) throws -> T
+    ) throws -> T {
+        let client = try connectTcpService(connect: connect, serviceName: serviceName)
         defer { cleanup(client) }
 
         return try action(client)
@@ -1387,9 +1396,49 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI {
         }
     }
 
+    // lockdown 模式的常驻心跳连接：设备只在心跳连接在线期间才放行其它服务连接，
+    // 所以不能每次心跳都新建再关闭。只在心跳调用路径内释放，避免与阻塞中的读并发。
+    private var lockdownHeartbeatClient: OpaquePointer? = nil
+
+    private func syncPerformLockdownHeartbeat(interval: UInt64, newInterval: UnsafeMutablePointer<UInt64>) throws {
+        let client: OpaquePointer
+        if let existing = lockdownHeartbeatClient {
+            client = existing
+        } else {
+            client = try connectTcpService(connect: heartbeat_connect, serviceName: "heartbeat")
+            lockdownHeartbeatClient = client
+            debugLog("[IdeviceGateway] lockdown heartbeat connection opened")
+        }
+
+        func dropClient() {
+            heartbeat_client_free(client)
+            lockdownHeartbeatClient = nil
+        }
+
+        if let getErr = heartbeat_get_marco(client, interval, newInterval) {
+            let msg = self.getErrorMessage(from: getErr)
+            debugLog("[IdeviceGateway] lockdown heartbeat get_marco failed: \(msg)")
+            idevice_error_free(getErr)
+            dropClient()
+            throw IdeviceGatewayError(.serviceError, reason: "Heartbeat receive failed, error: (\(msg))")
+        }
+        if let sendErr = heartbeat_send_polo(client) {
+            let msg = self.getErrorMessage(from: sendErr)
+            debugLog("[IdeviceGateway] lockdown heartbeat send_polo failed: \(msg)")
+            idevice_error_free(sendErr)
+            dropClient()
+            throw IdeviceGatewayError(.serviceError, reason: "Heartbeat send failed, error: (\(msg))")
+        }
+        verboseLog("[IdeviceGateway] lockdown heartbeat ok, newInterval: \(newInterval.pointee)")
+    }
+
     private func syncPerformHeartbeat(interval: UInt64, newInterval: UnsafeMutablePointer<UInt64>) throws {
        debugLog("[IdeviceGateway] performHeartbeat() called, interval: \(interval)")
        try verifyInitialized()
+       if pairingFileType != .rppairing {
+           try syncPerformLockdownHeartbeat(interval: interval, newInterval: newInterval)
+           return
+       }
        try performWithEitherService(
            connectRP: heartbeat_connect_rsd,
            connectLockdown: heartbeat_connect,
