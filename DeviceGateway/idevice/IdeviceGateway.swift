@@ -974,11 +974,19 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI {
                         }
                     }
 
-                    let fileData = try Data(contentsOf: fileURL, options: .alwaysMapped)
-                    if !fileData.isEmpty {
-                        try fileData.withUnsafeBytes { (buf: UnsafeRawBufferPointer) in
-                            if let baseAddress = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) {
-                                let writeErr = afc_file_write(fileHandle, baseAddress, fileData.count)
+                    // 整文件映射在大资源文件上会 ENOMEM；按 1 MB 分块读写，峰值与文件大小无关
+                    let input = try FileHandle(forReadingFrom: fileURL)
+                    defer { try? input.close() }
+                    var reachedEnd = false
+                    while !reachedEnd {
+                        try autoreleasepool {
+                            guard let chunk = try input.read(upToCount: 1 << 20), !chunk.isEmpty else {
+                                reachedEnd = true
+                                return
+                            }
+                            try chunk.withUnsafeBytes { (buf: UnsafeRawBufferPointer) in
+                                guard let baseAddress = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                                let writeErr = afc_file_write(fileHandle, baseAddress, chunk.count)
                                 if let writeErr = writeErr {
                                     let msg = self.getErrorMessage(from: writeErr)
                                     defer { idevice_error_free(writeErr) }
