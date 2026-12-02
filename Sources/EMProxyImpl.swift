@@ -54,6 +54,26 @@ public enum EMProxyError: Error, LocalizedError, CustomStringConvertible, Equata
     }
 }
 
+// em_proxy 在套接字失效后会全速重复打同一行；连续重复只在第 1 次和每 10 万次落日志
+private final class EMProxyLogDedup: @unchecked Sendable {
+    private let lock = NSLock()
+    private var last = ""
+    private var repeats = 0
+
+    func shouldLog(_ msg: String) -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        if msg == last {
+            repeats += 1
+            return repeats % 100_000 == 0 ? repeats : nil
+        }
+        last = msg
+        repeats = 0
+        return 0
+    }
+}
+private let emProxyLogDedup = EMProxyLogDedup()
+
 public final class EMProxyImpl: @unchecked Sendable, EMProxyAPI {
     private struct HandshakeConfig: Sendable {
         let host: String
@@ -72,7 +92,9 @@ public final class EMProxyImpl: @unchecked Sendable, EMProxyAPI {
     public init() {
         set_log_callback { level, msgPtr in
             guard let msgPtr = msgPtr else { return false }
-            let msg = "[EMProxy] \(String(cString: msgPtr))"
+            let raw = String(cString: msgPtr)
+            guard let repeats = emProxyLogDedup.shouldLog(raw) else { return true }
+            let msg = repeats > 0 ? "[EMProxy] \(raw) (repeated \(repeats)x)" : "[EMProxy] \(raw)"
             if level <= 1 {
                 verboseLog(msg)
             } else {
